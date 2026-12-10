@@ -1,6 +1,5 @@
 import asyncio
 import signal
-import threading
 import time
 
 from astrbot.api import logger
@@ -9,10 +8,12 @@ from astrbot.api.star import Context, Star, register
 
 BOOT_DELAY_SECONDS = 2.0
 READY_POLL_INTERVAL_SECONDS = 0.5
+# AstrBot 停止流程整体约 5 秒，这里预留其它插件/管理器的时间
+SHUTDOWN_SEND_TIMEOUT_SECONDS = 3.0
 _MISSING = object()
 
 
-@register("astrbot_plugin_boot_notice", "Deepseek,XiaoU", "开关机通知", "1.3.0")
+@register("astrbot_plugin_boot_notice", "Deepseek,XiaoU", "开关机通知", "1.3.2")
 class BootNotice(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
@@ -43,7 +44,8 @@ class BootNotice(Star):
         self._pending_sessions: set[str] = set()
         self._lock = asyncio.Lock()
         self._signal_installed = False
-        self._shutdown_sent = False
+        self._shutdown_started = False
+        self._shutdown_task: asyncio.Task | None = None
         self._boot_task: asyncio.Task | None = None
 
     @staticmethod
@@ -83,7 +85,7 @@ class BootNotice(Star):
         try:
             await asyncio.sleep(BOOT_DELAY_SECONDS)
             await self._wait_for_platforms_ready()
-            if self._shutdown_sent:
+            if self._shutdown_started:
                 logger.info("[boot_notice] 进程已在启动通知发出前退出，跳过发送")
                 return
 
@@ -181,20 +183,16 @@ class BootNotice(Star):
         return ok
 
     def _force_qq_group_scene(self, inst, session_id: str):
-        """临时把 QQ 群会话标记为 group，让 AstrBot 走主动推送而不是跳过。
+        """发送瞬间把 QQ 群会话标记为 group，强制走群主动推送接口。
 
-        AstrBot 的 qq_official 适配器要求本次运行内该会话有 scene/msg_id 才肯
-        主动推送；重启后缓存为空，因此会在发送前直接 return。这里只在发送瞬间
-        补状态，发送结束后立即还原，不影响后续正常收发。
+        AstrBot 的 qq_official 适配器根据 _session_scene 决定发送接口：
+        scene 不是 "group" 时会调用频道接口，导致“频道不存在”。
+        即使已有缓存的 msg_id，也必须临时标记为 group，否则关闭通知会发错接口。
+        发送结束后还原，不影响后续正常收发。
         """
         scenes = getattr(inst, "_session_scene", None)
         if not isinstance(scenes, dict):
             return None
-        msg_ids = getattr(inst, "_session_last_message_id", None)
-        if isinstance(msg_ids, dict) and msg_ids.get(session_id):
-            return None  # 已有上下文，保持被动回复
-        if scenes.get(session_id) == "group":
-            return None  # 已是群场景，无需处理
 
         previous_scene = scenes.get(session_id, _MISSING)
         scenes[session_id] = "group"
@@ -204,6 +202,9 @@ class BootNotice(Star):
             inst._allow_group_proactive_send = True
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[boot_notice] 无法临时开启主动推送: {e}")
+
+        if previous_scene == "group" and previous_allow is True:
+            return None  # 状态已经正确，无需还原
 
         def restore() -> None:
             if previous_scene is _MISSING:
@@ -391,41 +392,61 @@ class BootNotice(Star):
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
                 signal.signal(
-                    sig, self._make_signal_handler(signal.getsignal(sig), loop)
+                    sig,
+                    self._make_signal_handler(sig, signal.getsignal(sig), loop),
                 )
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[boot_notice] 挂载信号 {sig} 失败: {e}")
         self._signal_installed = True
         logger.info("[boot_notice] 已挂载进程退出信号监听")
 
-    def _make_signal_handler(self, old_handler, loop):
-        def handler(signum, frame):
-            # 投递发送任务
-            if not self._shutdown_sent:
-                self._shutdown_sent = True
-                loop.call_soon_threadsafe(
-                    lambda: asyncio.ensure_future(
-                        self._send_many(
-                            self.sessions,
-                            self.shutdown_msg,
-                            force_proactive=True,
-                        ),
-                    ),
-                )
+    def _make_signal_handler(self, sig, old_handler, loop):
+        # 插件重载后新实例会接管信号；跳过旧实例的处理器，避免退出时重复发送
+        if getattr(old_handler, "_boot_notice_handler", False):
+            old_handler = getattr(old_handler, "_boot_notice_previous", old_handler)
 
-            # 延迟 2 秒放行原退出逻辑
-            def chain():
+        def handler(signum, frame):
+            logger.info(f"[boot_notice] 收到退出信号 {sig.name}，准备发送关闭通知")
+            # 只提前创建任务，不阻塞信号处理；terminate() 会等待发送完成
+            try:
+                loop.call_soon_threadsafe(self._start_shutdown_notice)
+            except RuntimeError as e:
+                logger.warning(f"[boot_notice] 无法投递关闭通知任务: {e}")
+
+            # 继续执行 AstrBot 原有的退出逻辑，避免阻断优雅退出
+            if callable(old_handler):
                 try:
-                    if callable(old_handler):
-                        old_handler(signum, frame)
-                    else:
-                        signal.default_int_handler(signum, frame)
+                    old_handler(signum, frame)
                 except Exception as e:  # noqa: BLE001
                     logger.debug(f"[boot_notice] 执行原信号处理器异常: {e}")
 
-            threading.Timer(2.0, chain).start()
-
+        handler._boot_notice_handler = True
+        handler._boot_notice_previous = old_handler
         return handler
+
+    def _start_shutdown_notice(self) -> None:
+        """在当前事件循环里创建关闭通知任务，进程内只尝试一次。"""
+        if self._shutdown_started:
+            return
+        self._shutdown_started = True
+        if not (self.notify_on_shutdown and self.sessions):
+            return
+        try:
+            self._shutdown_task = asyncio.create_task(self._send_shutdown_notice())
+        except RuntimeError as e:
+            logger.warning(f"[boot_notice] 无法创建关闭通知任务: {e}")
+
+    async def _send_shutdown_notice(self) -> None:
+        logger.info("[boot_notice] 正在发送关闭通知")
+        failed = await self._send_many(
+            self.sessions,
+            self.shutdown_msg,
+            force_proactive=True,
+        )
+        if failed:
+            logger.warning(f"[boot_notice] 关闭通知未送达: {', '.join(failed)}")
+        else:
+            logger.info(f"[boot_notice] 关闭通知已发送: {len(self.sessions)} 个会话")
 
     async def terminate(self):
         """插件被停用/卸载时的兜底触发点"""
@@ -438,18 +459,20 @@ class BootNotice(Star):
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"[boot_notice] 取消启动通知任务异常: {e}")
 
-        if self.notify_on_shutdown and self.sessions and not self._shutdown_sent:
-            self._shutdown_sent = True
-            try:
-                await asyncio.wait_for(
-                    self._send_many(
-                        self.sessions,
-                        self.shutdown_msg,
-                        force_proactive=True,
-                    ),
-                    timeout=5.0,
-                )
-            except TimeoutError:
-                logger.warning("[boot_notice] 关闭通知发送超时，后续目标可能未收到消息")
-            except Exception as e:  # noqa: BLE001
-                logger.error(f"[boot_notice] 关闭通知发送失败: {e}")
+        logger.info("[boot_notice] terminate 被调用")
+        self._start_shutdown_notice()
+        task = self._shutdown_task
+        if task is None:
+            return
+
+        try:
+            # 关键：平台适配器会在插件 terminate 之后才被关闭，
+            # 在这里等待发送完成，避免客户端被提前关闭导致消息丢失。
+            await asyncio.wait_for(task, timeout=SHUTDOWN_SEND_TIMEOUT_SECONDS)
+        except TimeoutError:
+            logger.warning(
+                f"[boot_notice] 关闭通知发送超时（{SHUTDOWN_SEND_TIMEOUT_SECONDS:g} 秒），"
+                "后续会话可能未收到消息"
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[boot_notice] 关闭通知发送失败: {e}")
